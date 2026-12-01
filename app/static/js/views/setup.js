@@ -11,12 +11,12 @@ export async function renderSetup() {
     try { site = await cached('/site'); } catch (e) { siteErr = e; }
   }
   const beds = await api('/beds');
-  const plants = await cached('/plants');
+  const [plants, products] = await Promise.all([cached('/plants'), cached('/products')]);
 
   return h('div', { class: 'stack' },
     h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, 'Setup'),
       h('p', {}, 'Location, beds and preferences. Everything else is computed from free public data.'))),
-    h('div', { class: 'grid grid-2' }, locationCard(settings, site, siteErr), prefsCard(settings)),
+    h('div', { class: 'grid grid-2' }, locationCard(settings, site, siteErr), prefsCard(settings, products)),
     bedsCard(beds, settings),
     site ? climateCard(site) : null,
     site ? siteSoilCard(site) : null,
@@ -56,21 +56,26 @@ function locationCard(settings, site, siteErr) {
 }
 
 // ------------------------------------------------------------- preferences
-function prefsCard(s) {
+function prefsCard(s, products) {
   const risk = select([{ value: 0.1, label: 'Cautious — 10% chance of frost' }, { value: 0.3, label: 'Balanced — 30%' }, { value: 0.5, label: 'Aggressive — 50% (median dates)' }], s.frost_risk);
   const lsf = h('input', { type: 'text', placeholder: 'MM-DD', value: s.lsf_override || '', size: 6 });
   const fff = h('input', { type: 'text', placeholder: 'MM-DD', value: s.fff_override || '', size: 6 });
   const cyc = select(Array.from({ length: 8 }, (_, i) => ({ value: i + 1, label: `${i + 1} year${i ? 's' : ''}` })), s.cycle_years);
   const start = h('input', { type: 'number', value: s.start_year, min: 1990, max: 2200 });
+  const feed = h('input', { type: 'checkbox', checked: s.auto_feed !== false });
+  const prod = select(Object.entries(products).filter(([, v]) => v.feed).map(([k, v]) => ({ value: k, label: v.name })), s.feed_product || 'blood_meal');
   return h('div', { class: 'card stack' }, h('h2', {}, 'Preferences'),
     field('Frost risk for tender crops', risk, 'How much risk you accept when setting out tomatoes, peppers, squash… Cold-hardy crops are handled separately.'),
     h('div', { class: 'form-grid' },
       field('Your last spring frost', lsf, 'Optional local knowledge (MM-DD). Shifts the 30-year record to match.'),
       field('Your first fall frost', fff, 'Optional (MM-DD).')),
     h('div', { class: 'form-grid' }, field('Rotation cycle length', cyc, 'Years before the plan repeats (3–4 is typical).'), field('Cycle year 1 is', start)),
+    h('label', { class: 'check' }, feed, 'Plan feedings for crops my soil can’t feed on its own'),
+    field('Fertilizer to plan with', prod, 'Amounts and dates go on your calendar and into the nitrogen model. Legume cover crops, compost and amendments you add yourself count first.'),
     h('div', {}, h('button', { class: 'primary', onclick: async () => {
       await api('/settings', { method: 'PUT', body: { frost_risk: Number(risk.value), lsf_override: lsf.value || null,
-        fff_override: fff.value || null, cycle_years: Number(cyc.value), start_year: Number(start.value) } });
+        fff_override: fff.value || null, cycle_years: Number(cyc.value), start_year: Number(start.value),
+        auto_feed: feed.checked, feed_product: prod.value } });
       invalidate(); toast('Saved'); rerender();
     } }, 'Save preferences')));
 }
@@ -78,7 +83,9 @@ function prefsCard(s) {
 // -------------------------------------------------------------------- beds
 function bedsCard(beds, settings) {
   const card = h('div', { class: 'card stack' }, h('div', { class: 'row between' }, h('h2', {}, 'Beds'),
-    h('button', { class: 'primary', onclick: () => bedDialog(null, beds.presets) }, '+ Add bed')));
+    h('div', { class: 'row' },
+      beds.beds.length ? h('button', { class: 'danger', onclick: () => delAllBeds(beds.beds.length) }, 'Remove all beds') : null,
+      h('button', { class: 'primary', onclick: () => bedDialog(null, beds.presets) }, '+ Add bed'))));
   card.append(sizingForm(settings));
   if (!beds.beds.length) card.append(h('div', { class: 'empty' }, settings.auto_size === false
     ? 'No beds yet. Add each raised bed, row or plot you rotate crops through.'
@@ -126,6 +133,14 @@ function delBed(b) {
     } }]);
 }
 
+function delAllBeds(n) {
+  modal(`Remove all ${n} bed${n === 1 ? '' : 's'}?`, h('p', {}, 'This also removes every planting, amendment and watering log. Your location, preferences and custom plants are kept.'), [
+    { label: 'Cancel' },
+    { label: 'Remove all', class: 'danger', onClick: async () => {
+      await api('/beds', { method: 'DELETE' }); invalidate(); toast('All beds removed'); rerender();
+    } }]);
+}
+
 function bedDialog(b, presets) {
   const soil = b?.soil || {};
   const name = h('input', { type: 'text', value: b?.name || '', placeholder: 'e.g. North bed 1' });
@@ -137,16 +152,20 @@ function bedDialog(b, presets) {
   const num = (v, ph) => h('input', { type: 'number', step: 'any', value: v ?? '', placeholder: ph });
   const om = num(soil.om_pct, 'auto'), ph = num(soil.ph, 'auto');
   const sand = num(soil.sand, 'auto'), silt = num(soil.silt, 'auto'), clay = num(soil.clay, 'auto');
+  const pPpm = num(soil.p_ppm, 'not tested'), kPpm = num(soil.k_ppm, 'not tested');
   const no3 = num(b?.initial_no3_ppm ?? 10, '10');
   const mulch = h('input', { type: 'checkbox', checked: !!b?.mulched });
   const body = h('div', { class: 'stack' },
     h('div', { class: 'form-grid' }, field('Name', name), field('Length (ft)', len), field('Width (ft)', wid), field('Type', kind)),
     field('Soil', preset, 'Native soil comes from the USDA soil survey for your location; raised-bed mix assumes topsoil + compost.'),
-    h('details', { open: !!(soil.om_pct || soil.ph || soil.sand) }, h('summary', {}, 'Soil test results (optional)'),
+    h('details', { open: !!(soil.om_pct || soil.ph || soil.sand || soil.p_ppm || soil.k_ppm) }, h('summary', {}, 'Soil test results (optional)'),
       h('div', { class: 'form-grid', style: { marginTop: '.5rem' } },
         field('Organic matter %', om), field('pH', ph), field('Sand %', sand), field('Silt %', silt), field('Clay %', clay),
+        field('Phosphorus, P (ppm)', pPpm), field('Potassium, K (ppm)', kPpm),
         field('Nitrate-N (ppm)', no3, 'Starting point for the nitrogen model')),
-      h('p', { class: 'tiny' }, 'Your state extension service runs inexpensive soil tests (~$15–30).')),
+      h('p', { class: 'tiny' }, 'Your county extension office runs inexpensive soil tests (~$15–30); ask for a standard garden test. '
+        + 'Enter phosphorus and potassium as ppm (Mehlich-3, the usual method). If your report gives lb/acre, divide by 2. '
+        + 'With these, the feeding plan builds up what’s low and skips what you already have plenty of.')),
     h('label', { class: 'check' }, mulch, 'Mulched (straw, leaves, wood chips) — reduces evaporation'));
   modal(b ? `Edit ${b.name}` : 'Add bed', body, [
     { label: 'Cancel' },
@@ -154,6 +173,7 @@ function bedDialog(b, presets) {
       const s = { preset: preset.value };
       const put = (k, el) => { if (el.value !== '') s[k] = Number(el.value); };
       put('om_pct', om); put('ph', ph); put('sand', sand); put('silt', silt); put('clay', clay);
+      put('p_ppm', pPpm); put('k_ppm', kPpm);
       const payload = { name: name.value || 'Bed', length_ft: Number(len.value), width_ft: Number(wid.value),
         kind: kind.value, soil: s, mulched: mulch.checked, initial_no3_ppm: Number(no3.value || 10) };
       await api(b ? `/beds/${b.id}` : '/beds', { method: b ? 'PUT' : 'POST', body: payload });
@@ -203,7 +223,10 @@ function siteSoilCard(site) {
   const sp = site.soil;
   return h('div', { class: 'card' }, h('h2', {}, 'Native soil at your location'),
     h('p', {}, `${sp.name || 'Soil'}: ${sp.texture}, ${f1(sp.om_pct)}% organic matter, pH ${f1(sp.ph)}, holds ${f2(sp.awc)}" of water per inch${sp.drainage ? `, ${sp.drainage.toLowerCase()}` : ''}.`),
-    h('p', { class: 'tiny' }, `Source: ${sp.source}. Used for in-ground beds; raised beds default to a compost-rich mix.`));
+    h('p', { class: 'tiny' }, `Source: ${sp.source}. Used for in-ground beds; raised beds default to a compost-rich mix.`),
+    site.nitrogen ? h('h3', {}, site.nitrogen.headline) : null,
+    site.nitrogen ? h('p', {}, site.nitrogen.text) : null,
+    site.nitrogen ? h('p', { class: 'tiny' }, site.nitrogen.plan) : null);
 }
 
 function customCard(plants) {

@@ -1,3 +1,6 @@
+from app import db
+
+
 def test_needs_location_first(client):
     r = client.get("/api/site")
     assert r.status_code == 409 and r.json()["code"] == "no_location"
@@ -122,7 +125,33 @@ def test_old_database_gets_the_auto_bed_column(tmp_path, monkeypatch):
         db.reset()
 
 
+def test_delete_all_beds(located):
+    c = located
+    a = _bed(c, name="A")
+    _bed(c, name="B")
+    c.post("/api/plantings", json={"bed_id": a["id"], "plant_id": "tomato", "cycle_year": 1})
+    for path, body in [("/api/amendments", {"bed_id": a["id"], "date": "04-01",
+                                            "product": "compost", "amount_lb": 10}),
+                       ("/api/waterings", {"bed_id": a["id"], "date": "2026-06-01", "inches": 1})]:
+        assert c.post(path, json=body).status_code == 200
+    assert db.query("SELECT 1 FROM amendments") and db.query("SELECT 1 FROM waterings")
+    r = c.delete("/api/beds").json()
+    assert r["beds_removed"] == 2
+    assert c.get("/api/beds").json()["beds"] == []
+    assert c.get("/api/plantings").json()["plantings"] == []
+    assert not db.query("SELECT 1 FROM amendments") and not db.query("SELECT 1 FROM waterings")
+
+
+def test_version_reports_the_build(client, monkeypatch):
+    assert client.get("/api/version").json() == {"version": "dev", "commit": None, "built": None}
+    monkeypatch.setenv("APP_VERSION", "1f4b2b3c0ffee")
+    monkeypatch.setenv("APP_BUILT", "2026-10-16T19:45:00Z")
+    v = client.get("/api/version").json()
+    assert v == {"version": "1f4b2b3", "commit": "1f4b2b3c0ffee", "built": "2026-10-16T19:45:00Z"}
+
+
 def test_app_files_are_revalidated(client):
     for path in ("/", "/static/js/app.js"):
         assert client.get(path).headers["cache-control"] == "no-cache"
-    assert "cache-control" not in client.get("/api/settings").headers
+    # API answers are not app files: the no-cache rule must not reach them
+    assert client.get("/api/settings").headers.get("cache-control") != "no-cache"
