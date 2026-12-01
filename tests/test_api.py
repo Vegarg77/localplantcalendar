@@ -148,3 +148,10 @@ def test_version_reports_the_build(client, monkeypatch):
     monkeypatch.setenv("APP_BUILT", "2026-10-16T19:45:00Z")
     v = client.get("/api/version").json()
     assert v == {"version": "1f4b2b3", "commit": "1f4b2b3c0ffee", "built": "2026-10-16T19:45:00Z"}
+
+
+def test_app_files_are_revalidated(client):
+    for path in ("/", "/static/js/app.js"):
+        assert client.get(path).headers["cache-control"] == "no-cache"
+    # API answers are not app files: the no-cache rule must not reach them
+    assert client.get("/api/settings").headers.get("cache-control") != "no-cache"
